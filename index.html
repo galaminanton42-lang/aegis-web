@@ -132,7 +132,7 @@ const LS = { get: (k, d) => { try {
     }
     catch (e) { } } };
 const ST = { tab: 'check', meta: null, texts: [], thumbs: {}, zones: [], checks: [], zone: null, photos: [], busy: '', q: '' };
-const CFG = () => Object.assign({ provider: 'gemini', model: '', key: '', consent: false, url: 'http://localhost:8080/v1', nref: 20 }, LS.get('vit-cfg', {}));
+const CFG = () => Object.assign({ provider: 'gemini', model: '', key: '', consent: false, url: 'http://localhost:8080/v1', nref: 20, mode: 'slides' }, LS.get('vit-cfg', {}));
 const DEFMODEL = { gemini: 'gemini-3.8-flash', openrouter: 'qwen/qwen2.5-vl-72b-instruct:free', local: 'gemma-4' };
 let toastT;
 function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('on'), 3200); }
@@ -278,12 +278,19 @@ const PROMPT = (zone, nRef, nPh) => `Ты проверяющий оформле�
 Ответь только JSON без пояснений в таком виде:
 {"verdict":"ok|issues|fail","summary":"1-2 предложения по-русски","checks":[{"rule":"короткое правило из слайда","status":"ok|bad|unsure","comment":"что видно на фото"}],"fix":["что исправить, коротко"]}
 verdict: ok если нарушений нет, issues если есть мелкие, fail если оформление в основном не соответствует. Не больше 12 пунктов в checks. Люди на фото не оцениваются.`;
+const PROMPT2 = (zone, nPh, n, tot) => `Ты проверяющий оформления офиса продаж оператора связи.
+Первое изображение: слайд ${n} из ${tot} с правилами оформления зоны «${zone.name}».${zone.note ? ' Пояснение: ' + zone.note : ''}
+Следующие ${nPh} изображений: фото реального офиса.
+Задача: внимательно прочитай слайд и выпиши КАЖДОЕ отдельное правило и требование с него (количество, порядок, расстояния, что можно и что нельзя, подписи, цены). Для каждого проверь по фото. Не пропускай мелкие пункты и не объединяй разные правила.
+Оценивай только то, что видно на фото. Если пункт нельзя проверить по фото или он не относится к показанной части офиса, ставь "unsure". Ничего не выдумывай. Людей не оценивай.
+Ответь только JSON без пояснений:
+{"verdict":"ok|issues|fail","summary":"1-2 предложения по-русски","checks":[{"rule":"правило со слайда","status":"ok|bad|unsure","comment":"что видно на фото"}],"fix":["что исправить, коротко"]}`;
 function parseVerdict(txt) {
     const m = String(txt || '').match(/\{[\s\S]*\}/);
     if (!m)
         throw new Error('format');
     const j = JSON.parse(m[0]), st = x => (x === 'ok' || x === 'bad') ? x : 'unsure';
-    const checks = (Array.isArray(j.checks) ? j.checks : []).slice(0, 20).map(c => ({ rule: String(c.rule || '').slice(0, 200), status: st(c.status), comment: String(c.comment || '').slice(0, 400) }));
+    const checks = (Array.isArray(j.checks) ? j.checks : []).slice(0, 40).map(c => ({ rule: String(c.rule || '').slice(0, 200), status: st(c.status), comment: String(c.comment || '').slice(0, 400) }));
     let v = ['ok', 'issues', 'fail'].includes(j.verdict) ? j.verdict : (checks.some(c => c.status === 'bad') ? 'issues' : 'ok');
     return { verdict: v, summary: String(j.summary || '').slice(0, 500), checks, fix: (Array.isArray(j.fix) ? j.fix : []).slice(0, 12).map(x => String(x).slice(0, 300)) };
 }
@@ -296,11 +303,11 @@ async function autoModel(key, skip) {
     const l = ok.filter(m => m.n !== skip);
     return l.length ? l[0].n : null;
 }
-async function askAI(zone, refs, photos) {
+async function askAI(zone, refs, photos, one) {
     let tried = false;
     for (let t = 0;; t++) {
         try {
-            return await askAI1(zone, refs, photos);
+            return await askAI1(zone, refs, photos, one);
         }
         catch (e) {
             const c = CFG();
@@ -325,9 +332,9 @@ async function askAI(zone, refs, photos) {
         }
     }
 }
-async function askAI1(zone, refs, photos) {
+async function askAI1(zone, refs, photos, one) {
     const c = CFG(), model = c.model || DEFMODEL[c.provider]; if (c.provider === 'local')
-        refs = refs.slice(0, 2); const txt = PROMPT(zone, refs.length, photos.length), b64 = u => u.split(',')[1];
+        refs = refs.slice(0, 2); const txt = one ? PROMPT2(zone, photos.length, one[0], one[1]) : PROMPT(zone, refs.length, photos.length), b64 = u => u.split(',')[1];
     const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 90000);
     try {
         let r, j, out;
@@ -357,6 +364,7 @@ async function askAI1(zone, refs, photos) {
         if (e && e.http) {
             const er = new Error(e.http === 429 ? 'Лимит бесплатных запросов исчерпан. Подождите 1–2 минуты. Если не проходит, лимит этой модели на сегодня выбран: выберите другую модель в настройках («Показать доступные модели») или подождите до завтра.' : (e.http === 400 || e.http === 403 || e.http === 401) ? 'Сервис отказал (' + e.http + '). Проверьте ключ и модель. Если вы в России, Google Gemini может требовать VPN.' : 'Ошибка сервиса (' + e.http + '). ' + (e.msg || ''));
             er.nomodel = e.http === 404;
+            er.rate = e.http === 429;
             er.retry = e.http === 503 || e.http === 500 || e.http === 502 || e.http === 504;
             throw er;
         }
@@ -385,17 +393,65 @@ async function runCheck(manual) {
         return;
     }
     ST.busy = 'ai';
+    ST.aiProg = '';
     render();
     try {
-        const refs = [];
-        const nr = Math.max(1, Math.min(20, +c.nref || 20));
-        for (const p of z.pages.slice(0, nr))
-            refs.push(await pageImg(p, z.pages.length > 8 ? 800 : 900));
+        const nr = Math.max(1, Math.min(20, +c.nref || 20)), pgs = z.pages.slice(0, nr);
         const small = [];
         for (const u of ST.photos.slice(0, 4))
             small.push(await shrinkUrl(u, 896, 0.7));
-        const res = await askAI(z, refs, small);
-        await saveCheck(z, res, 'ИИ');
+        if (c.mode === 'all') {
+            const refs = [];
+            for (const p of pgs)
+                refs.push(await pageImg(p, pgs.length > 8 ? 800 : 900));
+            await saveCheck(z, await askAI(z, refs, small), 'ИИ');
+            return;
+        }
+        const all = [];
+        let err = null;
+        for (let i = 0; i < pgs.length; i++) {
+            ST.aiProg = 'Слайд ' + (i + 1) + ' из ' + pgs.length;
+            const pb = $('#aiprog');
+            if (pb)
+                pb.textContent = ST.aiProg;
+            try {
+                const ref = await pageImg(pgs[i], 1000);
+                let res;
+                try {
+                    res = await askAI(z, [ref], small, [i + 1, pgs.length]);
+                }
+                catch (e) {
+                    if (!e.rate)
+                        throw e;
+                    toast('Лимит в минуту, жду 40 секунд…');
+                    await new Promise(r => setTimeout(r, 40000));
+                    res = await askAI(z, [ref], small, [i + 1, pgs.length]);
+                }
+                all.push({ n: pgs[i], res });
+            }
+            catch (e) {
+                err = e;
+                break;
+            }
+        }
+        if (!all.length)
+            throw err;
+        const checks = [], fix = [];
+        let worst = 'ok';
+        const rank = { ok: 0, issues: 1, fail: 2 };
+        for (const a of all) {
+            if (rank[a.res.verdict] > rank[worst])
+                worst = a.res.verdict;
+            a.res.checks.forEach(x => checks.push(Object.assign({}, x, { rule: '[' + a.n + '] ' + x.rule })));
+            a.res.fix.forEach(x => fix.push(x));
+        }
+        const bad = checks.filter(x => x.status === 'bad').length, ok = checks.filter(x => x.status === 'ok').length, un = checks.length - bad - ok;
+        let sm = 'Проверено слайдов: ' + all.length + ' из ' + pgs.length + '. Пунктов: верно ' + ok + ', нарушено ' + bad + ', не видно ' + un + '.';
+        if (err)
+            sm += ' Остановилось на ошибке: ' + err.message;
+        if (bad && worst === 'ok')
+            worst = 'issues';
+        await saveCheck(z, { verdict: worst, summary: sm, checks, fix: [...new Set(fix)].slice(0, 30) }, 'ИИ');
     }
     catch (e) {
         toast(e.message);
@@ -434,7 +490,7 @@ function vCheck() {
     const c = CFG(), ai = !!((c.provider === 'local' || c.key) && c.consent), z = ST.zones.find(x => x.id === ST.zone);
     const zl = ST.zones.map(x => `<button class="zone" data-a="zonePick" data-v="${x.id}" aria-pressed="${x.id === ST.zone}">${ZIMG(x)}<div><b>${esc(x.name)}</b><span>${x.pages.length} слайдов-эталонов</span></div></button>`).join('');
     const ph = ST.photos.map((u, i) => `<div class="photo"><img src="${u}" alt=""><button data-a="phDel" data-v="${i}" aria-label="Убрать">✕</button></div>`).join('');
-    const busy = ST.busy === 'ai' ? `<div class="card" style="flex-direction:row;align-items:center;gap:14px"><div class="spin"></div><div><b>ИИ смотрит фото…</b><div class="muted">Обычно 10–30 секунд</div></div></div>` : '';
+    const busy = ST.busy === 'ai' ? `<div class="card" style="flex-direction:row;align-items:center;gap:14px"><div class="spin"></div><div><b>ИИ смотрит фото…</b><div class="muted" id="aiprog">${esc(ST.aiProg || 'Обычно 10–30 секунд')}</div></div></div>` : '';
     return `<div class="sect">1. Зона</div>${zl}
 <div class="sect">2. Фото офиса</div><div class="card"><div class="photos">${ph}${ST.photos.length < 6 ? `<button class="add" data-a="phAdd">${IC.plus}<span>Снять / выбрать</span></button>` : ''}</div><div class="muted">Снимайте зону целиком и крупнее детали. Людей в кадр лучше не брать.</div></div>
 ${busy}<div class="sect">3. Проверить</div>
@@ -488,6 +544,7 @@ function openSettings() {
 <details class="card"><summary><b>Дополнительно</b></summary><div style="display:flex;flex-direction:column;gap:12px;margin-top:12px"><div class="seg" id="prov"><button data-p="gemini" aria-pressed="${c.provider === 'gemini'}">Google Gemini</button><button data-p="openrouter" aria-pressed="${c.provider === 'openrouter'}">OpenRouter</button><button data-p="local" aria-pressed="${c.provider === 'local'}">Свой сервер</button></div>
 <label class="f" id="ul" ${c.provider === 'local' ? '' : 'hidden'}>Адрес сервера (OpenAI-совместимый, например LLM Hub или Ollama)<input type="text" id="u" value="${esc(c.url)}"></label>
 <label class="f">Модель (можно оставить пустой)<input type="text" id="m" value="${esc(c.model)}" placeholder="${esc(DEFMODEL[c.provider])}"></label>
+<label class="f">Как проверять<select id="md"><option value="slides" ${c.mode !== 'all' ? 'selected' : ''}>По слайдам: точнее, но запросов столько же, сколько слайдов</option><option value="all" ${c.mode === 'all' ? 'selected' : ''}>Всё одним запросом: быстрее, но менее точно</option></select></label>
 <label class="f">Сколько слайдов-эталонов отправлять ИИ<select id="rf"><option value="20" ${(+c.nref || 20) === 20 ? 'selected' : ''}>Все слайды зоны (до 20)</option><option value="10" ${+c.nref === 10 ? 'selected' : ''}>До 10</option><option value="6" ${+c.nref === 6 ? 'selected' : ''}>До 6</option><option value="3" ${+c.nref === 3 ? 'selected' : ''}>До 3 (экономно, реже лимит)</option></select></label>
 <button class="btn ghost full" data-a="cfgModels">Показать доступные модели (Gemini)</button><div id="ml" class="row" style="flex-wrap:wrap"></div>
 </div></details>
@@ -495,7 +552,7 @@ function openSettings() {
     s.querySelector('#prov').onclick = e => { const b = e.target.closest('button'); if (!b)
         return; s.querySelectorAll('#prov button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); s.querySelector('#m').placeholder = DEFMODEL[b.dataset.p]; s.querySelector('#ul').hidden = b.dataset.p !== 'local'; };
 }
-function readCfg() { const s = $('#sheet'), p = s.querySelector('#prov [aria-pressed="true"]').dataset.p; return { provider: p, key: s.querySelector('#k').value.trim(), model: s.querySelector('#m').value.trim(), url: s.querySelector('#u').value.trim(), nref: +s.querySelector('#rf').value, consent: s.querySelector('#cs').checked }; }
+function readCfg() { const s = $('#sheet'), p = s.querySelector('#prov [aria-pressed="true"]').dataset.p; return { provider: p, key: s.querySelector('#k').value.trim(), model: s.querySelector('#m').value.trim(), url: s.querySelector('#u').value.trim(), nref: +s.querySelector('#rf').value, mode: s.querySelector('#md').value, consent: s.querySelector('#cs').checked }; }
 async function testKey() {
     const c = readCfg();
     if (!c.key && c.provider !== 'local') {
